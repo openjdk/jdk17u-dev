@@ -73,6 +73,7 @@ public class SSLHandshake {
     @Param({"true", "false"})
     boolean resume;
 
+    // In higher versions, this benchmark iterates a row of namedGroups for TLS 1.3.
     @Param({
             "TLSv1.2",
             "TLSv1.3"
