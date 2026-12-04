@@ -72,11 +72,16 @@ public class SSLHandshake {
     @Param({"true", "false"})
     boolean resume;
 
-    @Param({"TLSv1.2", "TLS"})
-    String tlsVersion;
+    // In higher versions, this benchmark iterates a row of namedGroups for TLS 1.3.
+    @Param({
+            "TLSv1.2",
+            "TLSv1.3"
+    })
+    String version;
 
     @Setup(Level.Trial)
     public void init() throws Exception {
+
         KeyStore ks = TestCertificates.getKeyStore();
         KeyStore ts = TestCertificates.getTrustStore();
 
@@ -88,7 +93,7 @@ public class SSLHandshake {
                 TrustManagerFactory.getDefaultAlgorithm());
         tmf.init(ts);
 
-        SSLContext sslCtx = SSLContext.getInstance(tlsVersion);
+        SSLContext sslCtx = SSLContext.getInstance(version);
         sslCtx.init(kmf.getKeyManagers(), tmf.getTrustManagers(), null);
         sslc = sslCtx;
     }
