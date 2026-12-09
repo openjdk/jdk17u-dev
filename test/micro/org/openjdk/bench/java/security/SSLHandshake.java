@@ -72,15 +72,21 @@ public class SSLHandshake {
     @Param({"true", "false"})
     boolean resume;
 
-    // In higher versions, this benchmark iterates a row of namedGroups for TLS 1.3.
     @Param({
-            "TLSv1.2",
-            "TLSv1.3"
+            "TLSv1.2-secp256r1",
+            "TLSv1.3-x25519", "TLSv1.3-secp256r1", "TLSv1.3-secp384r1",
+            "TLSv1.3-X25519MLKEM768", "TLSv1.3-SecP256r1MLKEM768", "TLSv1.3-SecP384r1MLKEM1024"
     })
-    String version;
+    String versionAndGroup;
+
+    private String tlsVersion;
+    private String namedGroup;
 
     @Setup(Level.Trial)
     public void init() throws Exception {
+        String[] components = versionAndGroup.split("-", 2);
+        tlsVersion = components[0];
+        namedGroup = components[1];
 
         KeyStore ks = TestCertificates.getKeyStore();
         KeyStore ts = TestCertificates.getTrustStore();
@@ -93,7 +99,7 @@ public class SSLHandshake {
                 TrustManagerFactory.getDefaultAlgorithm());
         tmf.init(ts);
 
-        SSLContext sslCtx = SSLContext.getInstance(version);
+        SSLContext sslCtx = SSLContext.getInstance(tlsVersion);
         sslCtx.init(kmf.getKeyManagers(), tmf.getTrustManagers(), null);
         sslc = sslCtx;
     }
@@ -186,5 +192,8 @@ public class SSLHandshake {
          */
         clientEngine = sslc.createSSLEngine("client", 80);
         clientEngine.setUseClientMode(true);
+
+        // Set the key exchange named group in client and server engines
+        System.setProperty("jdk.tls.namedGroups", namedGroup);
     }
 }
