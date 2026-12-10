@@ -195,12 +195,6 @@ public class SSLHandshake {
         clientEngine.setUseClientMode(true);
 
         // Set the key exchange named group in client and server engines
-        SSLParameters clientParams = clientEngine.getSSLParameters();
-        // not in 17 clientParams.setNamedGroups(new String[]{namedGroup});
-        clientEngine.setSSLParameters(clientParams);
-
-        SSLParameters serverParams = serverEngine.getSSLParameters();
-        // not in 17 serverParams.setNamedGroups(new String[]{namedGroup});
-        serverEngine.setSSLParameters(serverParams);
+        System.setProperty("jdk.tls.namedGroups", namedGroup);
     }
 }
