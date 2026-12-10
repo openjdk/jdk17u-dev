@@ -24,28 +24,18 @@
 
 #include "precompiled.hpp"
 #include "asm/macroAssembler.hpp"
-#include "asm/macroAssembler.inline.hpp"
-#include "ci/ciUtilities.hpp"
+#include "classfile/vmIntrinsics.hpp"
 #include "compiler/oopMap.hpp"
 #include "gc/shared/barrierSet.hpp"
 #include "gc/shared/barrierSetAssembler.hpp"
 #include "gc/shared/barrierSetNMethod.hpp"
 #include "gc/shared/gc_globals.hpp"
-#include "interpreter/interpreter.hpp"
 #include "memory/universe.hpp"
-#include "nativeInst_x86.hpp"
-#include "oops/instanceOop.hpp"
-#include "oops/method.hpp"
 #include "oops/objArrayKlass.hpp"
-#include "oops/oop.inline.hpp"
-#include "prims/methodHandles.hpp"
 #include "runtime/arguments.hpp"
-#include "runtime/frame.inline.hpp"
-#include "runtime/handles.inline.hpp"
 #include "runtime/sharedRuntime.hpp"
-#include "runtime/stubCodeGenerator.hpp"
 #include "runtime/stubRoutines.hpp"
-#include "runtime/thread.inline.hpp"
+#include "stubGenerator_x86_64.hpp"
 #ifdef COMPILER2
 #include "opto/runtime.hpp"
 #endif
@@ -56,39 +46,46 @@
 #include "gc/z/zThreadLocalData.hpp"
 #endif
 
-// Declaration and definition of StubGenerator (no .hpp file).
 // For a more detailed description of the stub routine structure
 // see the comment in stubRoutines.hpp
 
 #define __ _masm->
 #define TIMES_OOP (UseCompressedOops ? Address::times_4 : Address::times_8)
-#define a__ ((Assembler*)_masm)->
 
 #ifdef PRODUCT
 #define BLOCK_COMMENT(str) /* nothing */
 #else
 #define BLOCK_COMMENT(str) __ block_comment(str)
-#endif
+#endif // PRODUCT
 
 #define BIND(label) bind(label); BLOCK_COMMENT(#label ":")
-const int MXCSR_MASK = 0xFFC0;  // Mask out any pending exceptions
-
-// Stub Code definitions
-
-class StubGenerator: public StubCodeGenerator {
- private:
 
 #ifdef PRODUCT
 #define inc_counter_np(counter) ((void)0)
 #else
-  void inc_counter_np_(int& counter) {
+  void inc_counter_np_(MacroAssembler* _masm, int& counter) {
     // This can destroy rscratch1 if counter is far from the code cache
     __ incrementl(ExternalAddress((address)&counter));
   }
 #define inc_counter_np(counter) \
   BLOCK_COMMENT("inc_counter " #counter); \
-  inc_counter_np_(counter);
-#endif
+  inc_counter_np_(_masm, counter);
+
+#if COMPILER2_OR_JVMCI
+static int& get_profile_ctr(int shift) {
+  if (shift == 0) {
+    return SharedRuntime::_jbyte_array_copy_ctr;
+  } else if (shift == 1) {
+    return SharedRuntime::_jshort_array_copy_ctr;
+  } else if (shift == 2) {
+    return SharedRuntime::_jint_array_copy_ctr;
+  } else {
+    assert(shift == 3, "");
+    return SharedRuntime::_jlong_array_copy_ctr;
+  }
+}
+#endif // COMPILER2_OR_JVMCI
+#endif // !PRODUCT
 
   // Call stubs are used to call Java from C
   //
@@ -163,8 +160,8 @@ class StubGenerator: public StubCodeGenerator {
   //    We spill c_rarg0-c_rarg3 to this space.
 
   // Call stub stack layout word offsets from rbp
-  enum call_stub_layout {
 #ifdef _WIN64
+  enum call_stub_layout {
     xmm_save_first     = 6,  // save from xmm6
     xmm_save_last      = 31, // to xmm31
     xmm_save_base      = -9,
@@ -186,7 +183,14 @@ class StubGenerator: public StubCodeGenerator {
     parameters_off     =  7,
     parameter_size_off =  8,
     thread_off         =  9
-#else
+  };
+
+  static Address xmm_save(int reg) {
+    assert(reg >= xmm_save_first && reg <= xmm_save_last, "XMM register number out of range");
+    return Address(rbp, (xmm_save_base - (reg - xmm_save_first) * 2) * wordSize);
+  }
+#else // !_WIN64
+  enum call_stub_layout {
     rsp_after_call_off = -12,
     mxcsr_off          = rsp_after_call_off,
     r15_off            = -11,
@@ -204,17 +208,10 @@ class StubGenerator: public StubCodeGenerator {
     retaddr_off        =  1,
     parameter_size_off =  2,
     thread_off         =  3
-#endif
   };
+#endif // _WIN64
 
-#ifdef _WIN64
-  Address xmm_save(int reg) {
-    assert(reg >= xmm_save_first && reg <= xmm_save_last, "XMM register number out of range");
-    return Address(rbp, (xmm_save_base - (reg - xmm_save_first) * 2) * wordSize);
-  }
-#endif
-
-  address generate_call_stub(address& return_address) {
+  address StubGenerator::generate_call_stub(address& return_address) {
     assert((int)frame::entry_frame_after_call_words == -(int)rsp_after_call_off + 1 &&
            (int)frame::entry_frame_call_wrapper_offset == (int)call_wrapper_off,
            "adjust this code");
@@ -289,7 +286,7 @@ class StubGenerator: public StubCodeGenerator {
       Label skip_ldmx;
       __ stmxcsr(mxcsr_save);
       __ movl(rax, mxcsr_save);
-      __ andl(rax, MXCSR_MASK);    // Only check control and mask bits
+      __ andl(rax, 0xFFC0); // Mask out any pending exceptions (only check control and mask bits)
       ExternalAddress mxcsr_std(StubRoutines::x86::addr_mxcsr_std());
       __ cmp32(rax, mxcsr_std);
       __ jcc(Assembler::equal, skip_ldmx);
@@ -445,7 +442,7 @@ class StubGenerator: public StubCodeGenerator {
   //
   // rax: exception oop
 
-  address generate_catch_exception() {
+  address StubGenerator::generate_catch_exception() {
     StubCodeMark mark(this, "StubRoutines", "catch_exception");
     address start = __ pc();
 
@@ -500,7 +497,7 @@ class StubGenerator: public StubCodeGenerator {
   //
   // NOTE: At entry of this stub, exception-pc must be on stack !!
 
-  address generate_forward_exception() {
+  address StubGenerator::generate_forward_exception() {
     StubCodeMark mark(this, "StubRoutines", "forward exception");
     address start = __ pc();
 
@@ -563,7 +560,7 @@ class StubGenerator: public StubCodeGenerator {
   // Arguments :
   //
   // Result:
-  address generate_orderaccess_fence() {
+  address StubGenerator::generate_orderaccess_fence() {
     StubCodeMark mark(this, "StubRoutines", "orderaccess_fence");
     address start = __ pc();
     __ membar(Assembler::StoreLoad);
@@ -577,7 +574,7 @@ class StubGenerator: public StubCodeGenerator {
   //
   // This routine is used to find the previous stack pointer for the
   // caller.
-  address generate_get_previous_sp() {
+  address StubGenerator::generate_get_previous_sp() {
     StubCodeMark mark(this, "StubRoutines", "get_previous_sp");
     address start = __ pc();
 
@@ -595,7 +592,7 @@ class StubGenerator: public StubCodeGenerator {
   // JNI code does not return to Java code without restoring the
   // MXCSR register to our expected state.
 
-  address generate_verify_mxcsr() {
+  address StubGenerator::generate_verify_mxcsr() {
     StubCodeMark mark(this, "StubRoutines", "verify_mxcsr");
     address start = __ pc();
 
@@ -608,7 +605,7 @@ class StubGenerator: public StubCodeGenerator {
       __ subptr(rsp, wordSize);      // allocate a temp location
       __ stmxcsr(mxcsr_save);
       __ movl(rax, mxcsr_save);
-      __ andl(rax, MXCSR_MASK);    // Only check control and mask bits
+      __ andl(rax, 0xFFC0); // Mask out any pending exceptions (only check control and mask bits)
       __ cmp32(rax, mxcsr_std);
       __ jcc(Assembler::equal, ok_ret);
 
@@ -626,7 +623,7 @@ class StubGenerator: public StubCodeGenerator {
     return start;
   }
 
-  address generate_f2i_fixup() {
+  address StubGenerator::generate_f2i_fixup() {
     StubCodeMark mark(this, "StubRoutines", "f2i_fixup");
     Address inout(rsp, 5 * wordSize); // return address + 4 saves
 
@@ -664,7 +661,7 @@ class StubGenerator: public StubCodeGenerator {
     return start;
   }
 
-  address generate_f2l_fixup() {
+  address StubGenerator::generate_f2l_fixup() {
     StubCodeMark mark(this, "StubRoutines", "f2l_fixup");
     Address inout(rsp, 5 * wordSize); // return address + 4 saves
     address start = __ pc();
@@ -701,7 +698,7 @@ class StubGenerator: public StubCodeGenerator {
     return start;
   }
 
-  address generate_d2i_fixup() {
+  address StubGenerator::generate_d2i_fixup() {
     StubCodeMark mark(this, "StubRoutines", "d2i_fixup");
     Address inout(rsp, 6 * wordSize); // return address + 5 saves
 
@@ -748,7 +745,7 @@ class StubGenerator: public StubCodeGenerator {
     return start;
   }
 
-  address generate_d2l_fixup() {
+  address StubGenerator::generate_d2l_fixup() {
     StubCodeMark mark(this, "StubRoutines", "d2l_fixup");
     Address inout(rsp, 6 * wordSize); // return address + 5 saves
 
@@ -795,7 +792,7 @@ class StubGenerator: public StubCodeGenerator {
     return start;
   }
 
-  address generate_iota_indices(const char *stub_name) {
+  address StubGenerator::generate_iota_indices(const char *stub_name) {
     __ align(CodeEntryAlignment);
     StubCodeMark mark(this, "StubRoutines", stub_name);
     address start = __ pc();
@@ -810,7 +807,7 @@ class StubGenerator: public StubCodeGenerator {
     return start;
   }
 
-  address generate_vector_byte_shuffle_mask(const char *stub_name) {
+  address StubGenerator::generate_vector_byte_shuffle_mask(const char *stub_name) {
     __ align(CodeEntryAlignment);
     StubCodeMark mark(this, "StubRoutines", stub_name);
     address start = __ pc();
@@ -821,7 +818,7 @@ class StubGenerator: public StubCodeGenerator {
     return start;
   }
 
-  address generate_fp_mask(const char *stub_name, int64_t mask) {
+  address StubGenerator::generate_fp_mask(const char *stub_name, int64_t mask) {
     __ align(CodeEntryAlignment);
     StubCodeMark mark(this, "StubRoutines", stub_name);
     address start = __ pc();
@@ -832,7 +829,7 @@ class StubGenerator: public StubCodeGenerator {
     return start;
   }
 
-  address generate_vector_mask(const char *stub_name, int64_t mask) {
+  address StubGenerator::generate_vector_mask(const char *stub_name, int64_t mask) {
     __ align(CodeEntryAlignment);
     StubCodeMark mark(this, "StubRoutines", stub_name);
     address start = __ pc();
@@ -849,7 +846,7 @@ class StubGenerator: public StubCodeGenerator {
     return start;
   }
 
-  address generate_vector_byte_perm_mask(const char *stub_name) {
+  address StubGenerator::generate_vector_byte_perm_mask(const char *stub_name) {
     __ align(CodeEntryAlignment);
     StubCodeMark mark(this, "StubRoutines", stub_name);
     address start = __ pc();
@@ -866,7 +863,7 @@ class StubGenerator: public StubCodeGenerator {
     return start;
   }
 
-  address generate_vector_fp_mask(const char *stub_name, int64_t mask) {
+  address StubGenerator::generate_vector_fp_mask(const char *stub_name, int64_t mask) {
     __ align(CodeEntryAlignment);
     StubCodeMark mark(this, "StubRoutines", stub_name);
     address start = __ pc();
@@ -883,11 +880,11 @@ class StubGenerator: public StubCodeGenerator {
     return start;
   }
 
-  address generate_vector_custom_i32(const char *stub_name, Assembler::AvxVectorLen len,
+  address StubGenerator::generate_vector_custom_i32(const char *stub_name, Assembler::AvxVectorLen len,
                                      int32_t val0, int32_t val1, int32_t val2, int32_t val3,
-                                     int32_t val4 = 0, int32_t val5 = 0, int32_t val6 = 0, int32_t val7 = 0,
-                                     int32_t val8 = 0, int32_t val9 = 0, int32_t val10 = 0, int32_t val11 = 0,
-                                     int32_t val12 = 0, int32_t val13 = 0, int32_t val14 = 0, int32_t val15 = 0) {
+                                     int32_t val4, int32_t val5, int32_t val6, int32_t val7,
+                                     int32_t val8, int32_t val9, int32_t val10, int32_t val11,
+                                     int32_t val12, int32_t val13, int32_t val14, int32_t val15) {
     __ align(CodeEntryAlignment);
     StubCodeMark mark(this, "StubRoutines", stub_name);
     address start = __ pc();
@@ -933,7 +930,7 @@ class StubGenerator: public StubCodeGenerator {
   //  * [tos + 7]: saved rax - saved by caller and bashed
   //  * [tos + 8]: saved r10 (rscratch1) - saved by caller
   //  * = popped on exit
-  address generate_verify_oop() {
+  address StubGenerator::generate_verify_oop() {
     StubCodeMark mark(this, "StubRoutines", "verify_oop");
     address start = __ pc();
 
@@ -1041,7 +1038,7 @@ class StubGenerator: public StubCodeGenerator {
   //    Rint  -  32-bits value
   //    Rtmp  -  scratch
   //
-  void assert_clean_int(Register Rint, Register Rtmp) {
+  void StubGenerator::assert_clean_int(Register Rint, Register Rtmp) {
 #ifdef ASSERT
     Label L;
     assert_different_registers(Rtmp, Rint);
@@ -1063,14 +1060,7 @@ class StubGenerator: public StubCodeGenerator {
   //  Output:
   //     rax   - &from[element count - 1]
   //
-  void array_overlap_test(address no_overlap_target, Address::ScaleFactor sf) {
-    assert(no_overlap_target != NULL, "must be generated");
-    array_overlap_test(no_overlap_target, NULL, sf);
-  }
-  void array_overlap_test(Label& L_no_overlap, Address::ScaleFactor sf) {
-    array_overlap_test(NULL, &L_no_overlap, sf);
-  }
-  void array_overlap_test(address no_overlap_target, Label* NOLp, Address::ScaleFactor sf) {
+  void StubGenerator::array_overlap_test(address no_overlap_target, Label* NOLp, Address::ScaleFactor sf) {
     const Register from     = c_rarg0;
     const Register to       = c_rarg1;
     const Register count    = c_rarg2;
@@ -1101,9 +1091,7 @@ class StubGenerator: public StubCodeGenerator {
   // Registers r9 and r10 are used to save rdi and rsi on Windows, which latter
   // are non-volatile.  r9 and r10 should not be used by the caller.
   //
-  DEBUG_ONLY(bool regs_in_thread;)
-
-  void setup_arg_regs(int nargs = 3) {
+  void StubGenerator::setup_arg_regs(int nargs) {
     const Register saved_rdi = r9;
     const Register saved_rsi = r10;
     assert(nargs == 3 || nargs == 4, "else fix");
@@ -1123,11 +1111,11 @@ class StubGenerator: public StubCodeGenerator {
     assert(c_rarg0 == rdi && c_rarg1 == rsi && c_rarg2 == rdx && c_rarg3 == rcx,
            "unexpected argument registers");
 #endif
-    DEBUG_ONLY(regs_in_thread = false;)
+    DEBUG_ONLY(_regs_in_thread = false;)
   }
 
-  void restore_arg_regs() {
-    assert(!regs_in_thread, "wrong call to restore_arg_regs");
+  void StubGenerator::restore_arg_regs() {
+    assert(!_regs_in_thread, "wrong call to restore_arg_regs");
     const Register saved_rdi = r9;
     const Register saved_rsi = r10;
 #ifdef _WIN64
@@ -1138,7 +1126,7 @@ class StubGenerator: public StubCodeGenerator {
 
   // This is used in places where r10 is a scratch register, and can
   // be adapted if r9 is needed also.
-  void setup_arg_regs_using_thread() {
+  void StubGenerator::setup_arg_regs_using_thread() {
     const Register saved_r15 = r9;
 #ifdef _WIN64
     __ mov(saved_r15, r15);  // r15 is callee saved and needs to be restored
@@ -1155,11 +1143,11 @@ class StubGenerator: public StubCodeGenerator {
     assert(c_rarg0 == rdi && c_rarg1 == rsi && c_rarg2 == rdx && c_rarg3 == rcx,
            "unexpected argument registers");
 #endif
-    DEBUG_ONLY(regs_in_thread = true;)
+    DEBUG_ONLY(_regs_in_thread = true;)
   }
 
-  void restore_arg_regs_using_thread() {
-    assert(regs_in_thread, "wrong call to restore_arg_regs");
+  void StubGenerator::restore_arg_regs_using_thread() {
+    assert(_regs_in_thread, "wrong call to restore_arg_regs");
     const Register saved_r15 = r9;
 #ifdef _WIN64
     __ get_thread(r15_thread);
@@ -1179,7 +1167,7 @@ class StubGenerator: public StubCodeGenerator {
   //   L_copy_bytes - entry label
   //   L_copy_8_bytes  - exit  label
   //
-  void copy_bytes_forward(Register end_from, Register end_to,
+  void StubGenerator::copy_bytes_forward(Register end_from, Register end_to,
                              Register qword_count, Register to,
                              Label& L_copy_bytes, Label& L_copy_8_bytes) {
     DEBUG_ONLY(__ stop("enter at entry label, not here"));
@@ -1256,7 +1244,7 @@ class StubGenerator: public StubCodeGenerator {
   //   L_copy_bytes - entry label
   //   L_copy_8_bytes  - exit  label
   //
-  void copy_bytes_backward(Register from, Register dest,
+  void StubGenerator::copy_bytes_backward(Register from, Register dest,
                               Register qword_count, Register to,
                               Label& L_copy_bytes, Label& L_copy_8_bytes) {
     DEBUG_ONLY(__ stop("enter at entry label, not here"));
@@ -1324,20 +1312,7 @@ class StubGenerator: public StubCodeGenerator {
     __ jcc(Assembler::greater, L_copy_8_bytes); // Copy trailing qwords
   }
 
-#ifndef PRODUCT
-    int& get_profile_ctr(int shift) {
-      if ( 0 == shift)
-        return SharedRuntime::_jbyte_array_copy_ctr;
-      else if(1 == shift)
-        return SharedRuntime::_jshort_array_copy_ctr;
-      else if(2 == shift)
-        return SharedRuntime::_jint_array_copy_ctr;
-      else
-        return SharedRuntime::_jlong_array_copy_ctr;
-    }
-#endif
-
-  void setup_argument_regs(BasicType type) {
+  void StubGenerator::setup_argument_regs(BasicType type) {
     if (type == T_BYTE || type == T_SHORT) {
       setup_arg_regs(); // from => rdi, to => rsi, count => rdx
                         // r9 and r10 may be used to save non-volatile registers
@@ -1347,7 +1322,7 @@ class StubGenerator: public StubCodeGenerator {
     }
   }
 
-  void restore_argument_regs(BasicType type) {
+  void StubGenerator::restore_argument_regs(BasicType type) {
     if (type == T_BYTE || type == T_SHORT) {
       restore_arg_regs();
     } else {
@@ -1379,7 +1354,7 @@ class StubGenerator: public StubCodeGenerator {
   //   used by generate_conjoint_[byte/int/short/long]_copy().
   //
 
-  address generate_disjoint_copy_avx3_masked(address* entry, const char *name, int shift,
+  address StubGenerator::generate_disjoint_copy_avx3_masked(address* entry, const char *name, int shift,
                                              bool aligned, bool is_oop, bool dest_uninitialized) {
     __ align(CodeEntryAlignment);
     StubCodeMark mark(this, "StubRoutines", name);
@@ -1595,8 +1570,7 @@ class StubGenerator: public StubCodeGenerator {
   //   c_rarg1   - destination array address
   //   c_rarg2   - element count, treated as ssize_t, can be zero
   //
-  //
-  address generate_conjoint_copy_avx3_masked(address* entry, const char *name, int shift,
+  address StubGenerator::generate_conjoint_copy_avx3_masked(address* entry, const char *name, int shift,
                                              address nooverlap_target, bool aligned, bool is_oop,
                                              bool dest_uninitialized) {
     __ align(CodeEntryAlignment);
@@ -1785,7 +1759,7 @@ class StubGenerator: public StubCodeGenerator {
   //   disjoint_byte_copy_entry is set to the no-overlap entry point
   //   used by generate_conjoint_byte_copy().
   //
-  address generate_disjoint_byte_copy(bool aligned, address* entry, const char *name) {
+  address StubGenerator::generate_disjoint_byte_copy(bool aligned, address* entry, const char *name) {
 #if COMPILER2_OR_JVMCI
     if (VM_Version::supports_avx512vlbw() && VM_Version::supports_bmi2() && MaxVectorSize  >= 32) {
        return generate_disjoint_copy_avx3_masked(entry, "jbyte_disjoint_arraycopy_avx3", 0,
@@ -1900,7 +1874,7 @@ class StubGenerator: public StubCodeGenerator {
   // dwords or qwords that span cache line boundaries will still be loaded
   // and stored atomically.
   //
-  address generate_conjoint_byte_copy(bool aligned, address nooverlap_target,
+  address StubGenerator::generate_conjoint_byte_copy(bool aligned, address nooverlap_target,
                                       address* entry, const char *name) {
 #if COMPILER2_OR_JVMCI
     if (VM_Version::supports_avx512vlbw() && VM_Version::supports_bmi2() && MaxVectorSize  >= 32) {
@@ -2012,7 +1986,7 @@ class StubGenerator: public StubCodeGenerator {
   //   disjoint_short_copy_entry is set to the no-overlap entry point
   //   used by generate_conjoint_short_copy().
   //
-  address generate_disjoint_short_copy(bool aligned, address *entry, const char *name) {
+  address StubGenerator::generate_disjoint_short_copy(bool aligned, address *entry, const char *name) {
 #if COMPILER2_OR_JVMCI
     if (VM_Version::supports_avx512vlbw() && VM_Version::supports_bmi2() && MaxVectorSize  >= 32) {
        return generate_disjoint_copy_avx3_masked(entry, "jshort_disjoint_arraycopy_avx3", 1,
@@ -2106,7 +2080,7 @@ class StubGenerator: public StubCodeGenerator {
     return start;
   }
 
-  address generate_fill(BasicType t, bool aligned, const char *name) {
+  address StubGenerator::generate_fill(BasicType t, bool aligned, const char *name) {
     __ align(CodeEntryAlignment);
     StubCodeMark mark(this, "StubRoutines", name);
     address start = __ pc();
@@ -2143,7 +2117,7 @@ class StubGenerator: public StubCodeGenerator {
   // or qwords that span cache line boundaries will still be loaded
   // and stored atomically.
   //
-  address generate_conjoint_short_copy(bool aligned, address nooverlap_target,
+  address StubGenerator::generate_conjoint_short_copy(bool aligned, address nooverlap_target,
                                        address *entry, const char *name) {
 #if COMPILER2_OR_JVMCI
     if (VM_Version::supports_avx512vlbw() && VM_Version::supports_bmi2() && MaxVectorSize  >= 32) {
@@ -2247,8 +2221,8 @@ class StubGenerator: public StubCodeGenerator {
   //   disjoint_int_copy_entry is set to the no-overlap entry point
   //   used by generate_conjoint_int_oop_copy().
   //
-  address generate_disjoint_int_oop_copy(bool aligned, bool is_oop, address* entry,
-                                         const char *name, bool dest_uninitialized = false) {
+  address StubGenerator::generate_disjoint_int_oop_copy(bool aligned, bool is_oop, address* entry,
+                                         const char *name, bool dest_uninitialized) {
 #if COMPILER2_OR_JVMCI
     if (VM_Version::supports_avx512vlbw() && VM_Version::supports_bmi2() && MaxVectorSize  >= 32) {
        return generate_disjoint_copy_avx3_masked(entry, "jint_disjoint_arraycopy_avx3", 2,
@@ -2357,9 +2331,9 @@ class StubGenerator: public StubCodeGenerator {
   // the hardware handle it.  The two dwords within qwords that span
   // cache line boundaries will still be loaded and stored atomicly.
   //
-  address generate_conjoint_int_oop_copy(bool aligned, bool is_oop, address nooverlap_target,
+  address StubGenerator::generate_conjoint_int_oop_copy(bool aligned, bool is_oop, address nooverlap_target,
                                          address *entry, const char *name,
-                                         bool dest_uninitialized = false) {
+                                         bool dest_uninitialized) {
 #if COMPILER2_OR_JVMCI
     if (VM_Version::supports_avx512vlbw() && VM_Version::supports_bmi2() && MaxVectorSize  >= 32) {
        return generate_conjoint_copy_avx3_masked(entry, "jint_conjoint_arraycopy_avx3", 2,
@@ -2471,8 +2445,8 @@ class StubGenerator: public StubCodeGenerator {
   //   disjoint_oop_copy_entry or disjoint_long_copy_entry is set to the
   //   no-overlap entry point used by generate_conjoint_long_oop_copy().
   //
-  address generate_disjoint_long_oop_copy(bool aligned, bool is_oop, address *entry,
-                                          const char *name, bool dest_uninitialized = false) {
+  address StubGenerator::generate_disjoint_long_oop_copy(bool aligned, bool is_oop, address *entry,
+                                          const char *name, bool dest_uninitialized) {
 #if COMPILER2_OR_JVMCI
     if (VM_Version::supports_avx512vlbw() && VM_Version::supports_bmi2() && MaxVectorSize  >= 32) {
        return generate_disjoint_copy_avx3_masked(entry, "jlong_disjoint_arraycopy_avx3", 3,
@@ -2580,9 +2554,9 @@ class StubGenerator: public StubCodeGenerator {
   //   c_rarg1   - destination array address
   //   c_rarg2   - element count, treated as ssize_t, can be zero
   //
-  address generate_conjoint_long_oop_copy(bool aligned, bool is_oop,
+  address StubGenerator::generate_conjoint_long_oop_copy(bool aligned, bool is_oop,
                                           address nooverlap_target, address *entry,
-                                          const char *name, bool dest_uninitialized = false) {
+                                          const char *name, bool dest_uninitialized) {
 #if COMPILER2_OR_JVMCI
     if (VM_Version::supports_avx512vlbw() && VM_Version::supports_bmi2() && MaxVectorSize  >= 32) {
        return generate_conjoint_copy_avx3_masked(entry, "jlong_conjoint_arraycopy_avx3", 3,
@@ -2673,7 +2647,7 @@ class StubGenerator: public StubCodeGenerator {
 
   // Helper for generating a dynamic type check.
   // Smashes no registers.
-  void generate_type_check(Register sub_klass,
+  void StubGenerator::generate_type_check(Register sub_klass,
                            Register super_check_offset,
                            Register super_klass,
                            Label& L_success) {
@@ -2691,7 +2665,6 @@ class StubGenerator: public StubCodeGenerator {
     __ BIND(L_miss);
   }
 
-  //
   //  Generate checkcasting array copy stub
   //
   //  Input:
@@ -2708,8 +2681,8 @@ class StubGenerator: public StubCodeGenerator {
   //    rax ==  0  -  success
   //    rax == -1^K - failure, where K is partial transfer count
   //
-  address generate_checkcast_copy(const char *name, address *entry,
-                                  bool dest_uninitialized = false) {
+  address StubGenerator::generate_checkcast_copy(const char *name, address *entry,
+                                  bool dest_uninitialized) {
 
     Label L_load_element, L_store_element, L_do_card_marks, L_done;
 
@@ -2888,7 +2861,6 @@ class StubGenerator: public StubCodeGenerator {
     return start;
   }
 
-  //
   //  Generate 'unsafe' array copy stub
   //  Though just as safe as the other stubs, it takes an unscaled
   //  size_t argument instead of an element count.
@@ -2901,7 +2873,7 @@ class StubGenerator: public StubCodeGenerator {
   // Examines the alignment of the operands and dispatches
   // to a long, int, short, or byte copy loop.
   //
-  address generate_unsafe_copy(const char *name,
+  address StubGenerator::generate_unsafe_copy(const char *name,
                                address byte_copy_entry, address short_copy_entry,
                                address int_copy_entry, address long_copy_entry) {
 
@@ -2955,7 +2927,7 @@ class StubGenerator: public StubCodeGenerator {
   // Perform range checks on the proposed arraycopy.
   // Kills temp, but nothing else.
   // Also, clean the sign bits of src_pos and dst_pos.
-  void arraycopy_range_checks(Register src,     // source array oop (c_rarg0)
+  void StubGenerator::arraycopy_range_checks(Register src,     // source array oop (c_rarg0)
                               Register src_pos, // source position (c_rarg1)
                               Register dst,     // destination array oo (c_rarg2)
                               Register dst_pos, // destination position (c_rarg3)
@@ -2984,7 +2956,6 @@ class StubGenerator: public StubCodeGenerator {
     BLOCK_COMMENT("arraycopy_range_checks done");
   }
 
-  //
   //  Generate generic array copy stubs
   //
   //  Input:
@@ -3001,7 +2972,7 @@ class StubGenerator: public StubCodeGenerator {
   //    rax ==  0  -  success
   //    rax == -1^K - failure, where K is partial transfer count
   //
-  address generate_generic_copy(const char *name,
+  address StubGenerator::generate_generic_copy(const char *name,
                                 address byte_copy_entry, address short_copy_entry,
                                 address int_copy_entry, address oop_copy_entry,
                                 address long_copy_entry, address checkcast_copy_entry) {
@@ -3312,7 +3283,7 @@ class StubGenerator: public StubCodeGenerator {
     return start;
   }
 
-  address generate_data_cache_writeback() {
+  address StubGenerator::generate_data_cache_writeback() {
     const Register src        = c_rarg0;  // source address
 
     __ align(CodeEntryAlignment);
@@ -3328,7 +3299,7 @@ class StubGenerator: public StubCodeGenerator {
     return start;
   }
 
-  address generate_data_cache_writeback_sync() {
+  address StubGenerator::generate_data_cache_writeback_sync() {
     const Register is_pre    = c_rarg0;  // pre or post sync
 
     __ align(CodeEntryAlignment);
@@ -3351,7 +3322,7 @@ class StubGenerator: public StubCodeGenerator {
     return start;
   }
 
-  void generate_arraycopy_stubs() {
+  void StubGenerator::generate_arraycopy_stubs() {
     address entry;
     address entry_jbyte_arraycopy;
     address entry_jshort_arraycopy;
@@ -3451,9 +3422,8 @@ class StubGenerator: public StubCodeGenerator {
   }
 
   // AES intrinsic stubs
-  enum {AESBlockSize = 16};
 
-  address generate_key_shuffle_mask() {
+  address StubGenerator::generate_key_shuffle_mask() {
     __ align(16);
     StubCodeMark mark(this, "StubRoutines", "key_shuffle_mask");
     address start = __ pc();
@@ -3462,7 +3432,7 @@ class StubGenerator: public StubCodeGenerator {
     return start;
   }
 
-  address generate_counter_shuffle_mask() {
+  address StubGenerator::generate_counter_shuffle_mask() {
     __ align(16);
     StubCodeMark mark(this, "StubRoutines", "counter_shuffle_mask");
     address start = __ pc();
@@ -3473,7 +3443,7 @@ class StubGenerator: public StubCodeGenerator {
 
   // Utility routine for loading a 128-bit key word in little endian format
   // can optionally specify that the shuffle mask is already in an xmmregister
-  void load_key(XMMRegister xmmdst, Register key, int offset, XMMRegister xmm_shuf_mask=NULL) {
+  void StubGenerator::load_key(XMMRegister xmmdst, Register key, int offset, XMMRegister xmm_shuf_mask) {
     __ movdqu(xmmdst, Address(key, offset));
     if (xmm_shuf_mask != NULL) {
       __ pshufb(xmmdst, xmm_shuf_mask);
@@ -3483,7 +3453,7 @@ class StubGenerator: public StubCodeGenerator {
   }
 
   // Utility routine for increase 128bit counter (iv in CTR mode)
-  void inc_counter(Register reg, XMMRegister xmmdst, int inc_delta, Label& next_block) {
+  void StubGenerator::inc_counter(Register reg, XMMRegister xmmdst, int inc_delta, Label& next_block) {
     __ pextrq(reg, xmmdst, 0x0);
     __ addq(reg, inc_delta);
     __ pinsrq(xmmdst, reg, 0x0);
@@ -3501,7 +3471,7 @@ class StubGenerator: public StubCodeGenerator {
   //   c_rarg1   - destination byte array address
   //   c_rarg2   - K (key) in little endian int array
   //
-  address generate_aescrypt_encryptBlock() {
+  address StubGenerator::generate_aescrypt_encryptBlock() {
     assert(UseAES, "need AES instructions and misaligned SSE support");
     __ align(CodeEntryAlignment);
     StubCodeMark mark(this, "StubRoutines", "aescrypt_encryptBlock");
@@ -3595,7 +3565,7 @@ class StubGenerator: public StubCodeGenerator {
   //   c_rarg1   - destination byte array address
   //   c_rarg2   - K (key) in little endian int array
   //
-  address generate_aescrypt_decryptBlock() {
+  address StubGenerator::generate_aescrypt_decryptBlock() {
     assert(UseAES, "need AES instructions and misaligned SSE support");
     __ align(CodeEntryAlignment);
     StubCodeMark mark(this, "StubRoutines", "aescrypt_decryptBlock");
@@ -3695,7 +3665,7 @@ class StubGenerator: public StubCodeGenerator {
   // Output:
   //   rax       - input length
   //
-  address generate_cipherBlockChaining_encryptAESCrypt() {
+  address StubGenerator::generate_cipherBlockChaining_encryptAESCrypt() {
     assert(UseAES, "need AES instructions and misaligned SSE support");
     __ align(CodeEntryAlignment);
     StubCodeMark mark(this, "StubRoutines", "cipherBlockChaining_encryptAESCrypt");
@@ -3845,7 +3815,7 @@ class StubGenerator: public StubCodeGenerator {
   // Output:
   //   rax       - input length
   //
-  address generate_cipherBlockChaining_decryptAESCrypt_Parallel() {
+  address StubGenerator::generate_cipherBlockChaining_decryptAESCrypt_Parallel() {
     assert(UseAES, "need AES instructions and misaligned SSE support");
     __ align(CodeEntryAlignment);
     StubCodeMark mark(this, "StubRoutines", "cipherBlockChaining_decryptAESCrypt");
@@ -4087,7 +4057,7 @@ class StubGenerator: public StubCodeGenerator {
     return start;
 }
 
-  address generate_electronicCodeBook_encryptAESCrypt() {
+  address StubGenerator::generate_electronicCodeBook_encryptAESCrypt() {
     __ align(CodeEntryAlignment);
     StubCodeMark mark(this, "StubRoutines", "electronicCodeBook_encryptAESCrypt");
     address start = __ pc();
@@ -4102,7 +4072,7 @@ class StubGenerator: public StubCodeGenerator {
     return start;
  }
 
-  address generate_electronicCodeBook_decryptAESCrypt() {
+  address StubGenerator::generate_electronicCodeBook_decryptAESCrypt() {
     __ align(CodeEntryAlignment);
     StubCodeMark mark(this, "StubRoutines", "electronicCodeBook_decryptAESCrypt");
     address start = __ pc();
@@ -4119,7 +4089,7 @@ class StubGenerator: public StubCodeGenerator {
 
   // ofs and limit are use for multi-block byte array.
   // int com.sun.security.provider.MD5.implCompress(byte[] b, int ofs)
-  address generate_md5_implCompress(bool multi_block, const char *name) {
+  address StubGenerator::generate_md5_implCompress(bool multi_block, const char *name) {
     __ align(CodeEntryAlignment);
     StubCodeMark mark(this, "StubRoutines", name);
     address start = __ pc();
@@ -4154,7 +4124,7 @@ class StubGenerator: public StubCodeGenerator {
     return start;
   }
 
-  address generate_upper_word_mask() {
+  address StubGenerator::generate_upper_word_mask() {
     __ align64();
     StubCodeMark mark(this, "StubRoutines", "upper_word_mask");
     address start = __ pc();
@@ -4163,7 +4133,7 @@ class StubGenerator: public StubCodeGenerator {
     return start;
   }
 
-  address generate_shuffle_byte_flip_mask() {
+  address StubGenerator::generate_shuffle_byte_flip_mask() {
     __ align64();
     StubCodeMark mark(this, "StubRoutines", "shuffle_byte_flip_mask");
     address start = __ pc();
@@ -4174,7 +4144,7 @@ class StubGenerator: public StubCodeGenerator {
 
   // ofs and limit are use for multi-block byte array.
   // int com.sun.security.provider.DigestBase.implCompressMultiBlock(byte[] b, int ofs, int limit)
-  address generate_sha1_implCompress(bool multi_block, const char *name) {
+  address StubGenerator::generate_sha1_implCompress(bool multi_block, const char *name) {
     __ align(CodeEntryAlignment);
     StubCodeMark mark(this, "StubRoutines", name);
     address start = __ pc();
@@ -4208,7 +4178,7 @@ class StubGenerator: public StubCodeGenerator {
     return start;
   }
 
-  address generate_pshuffle_byte_flip_mask() {
+  address StubGenerator::generate_pshuffle_byte_flip_mask() {
     __ align64();
     StubCodeMark mark(this, "StubRoutines", "pshuffle_byte_flip_mask");
     address start = __ pc();
@@ -4234,7 +4204,7 @@ class StubGenerator: public StubCodeGenerator {
   }
 
   //Mask for byte-swapping a couple of qwords in an XMM register using (v)pshufb.
-  address generate_pshuffle_byte_flip_mask_sha512() {
+  address StubGenerator::generate_pshuffle_byte_flip_mask_sha512() {
     __ align32();
     StubCodeMark mark(this, "StubRoutines", "pshuffle_byte_flip_mask_sha512");
     address start = __ pc();
@@ -4254,7 +4224,7 @@ class StubGenerator: public StubCodeGenerator {
 
 // ofs and limit are use for multi-block byte array.
 // int com.sun.security.provider.DigestBase.implCompressMultiBlock(byte[] b, int ofs, int limit)
-  address generate_sha256_implCompress(bool multi_block, const char *name) {
+  address StubGenerator::generate_sha256_implCompress(bool multi_block, const char *name) {
     assert(VM_Version::supports_sha() || VM_Version::supports_avx2(), "");
     __ align(CodeEntryAlignment);
     StubCodeMark mark(this, "StubRoutines", name);
@@ -4295,7 +4265,7 @@ class StubGenerator: public StubCodeGenerator {
     return start;
   }
 
-  address generate_sha512_implCompress(bool multi_block, const char *name) {
+  address StubGenerator::generate_sha512_implCompress(bool multi_block, const char *name) {
     assert(VM_Version::supports_avx2(), "");
     assert(VM_Version::supports_bmi2(), "");
     __ align(CodeEntryAlignment);
@@ -4330,7 +4300,7 @@ class StubGenerator: public StubCodeGenerator {
   }
 
   // This mask is used for incrementing counter value(linc0, linc4, etc.)
-  address counter_mask_addr() {
+  address StubGenerator::counter_mask_addr() {
     __ align64();
     StubCodeMark mark(this, "StubRoutines", "counter_mask_addr");
     address start = __ pc();
@@ -4387,7 +4357,7 @@ class StubGenerator: public StubCodeGenerator {
 
   // Vector AES Counter implementation
 
-  address counter_mask_ones_addr() {
+  address StubGenerator::counter_mask_ones_addr() {
     __ align64();
     StubCodeMark mark(this, "StubRoutines", "counter_mask_addr");
     address start = __ pc();
@@ -4398,7 +4368,7 @@ class StubGenerator: public StubCodeGenerator {
     return start;
   }
 
-  address generate_counterMode_VectorAESCrypt()  {
+  address StubGenerator::generate_counterMode_VectorAESCrypt()  {
     __ align(CodeEntryAlignment);
     StubCodeMark mark(this, "StubRoutines", "counterMode_AESCrypt");
     address start = __ pc();
@@ -4480,7 +4450,7 @@ class StubGenerator: public StubCodeGenerator {
   // Output:
   //   rax       - input length
   //
-  address generate_counterMode_AESCrypt_Parallel() {
+  address StubGenerator::generate_counterMode_AESCrypt_Parallel() {
     assert(UseAES, "need AES instructions and misaligned SSE support");
     __ align(CodeEntryAlignment);
     StubCodeMark mark(this, "StubRoutines", "counterMode_AESCrypt");
@@ -4766,7 +4736,7 @@ class StubGenerator: public StubCodeGenerator {
     return start;
   }
 
-void roundDec(XMMRegister xmm_reg) {
+void StubGenerator::roundDec(XMMRegister xmm_reg) {
   __ vaesdec(xmm1, xmm1, xmm_reg, Assembler::AVX_512bit);
   __ vaesdec(xmm2, xmm2, xmm_reg, Assembler::AVX_512bit);
   __ vaesdec(xmm3, xmm3, xmm_reg, Assembler::AVX_512bit);
@@ -4777,7 +4747,7 @@ void roundDec(XMMRegister xmm_reg) {
   __ vaesdec(xmm8, xmm8, xmm_reg, Assembler::AVX_512bit);
 }
 
-void roundDeclast(XMMRegister xmm_reg) {
+void StubGenerator::roundDeclast(XMMRegister xmm_reg) {
   __ vaesdeclast(xmm1, xmm1, xmm_reg, Assembler::AVX_512bit);
   __ vaesdeclast(xmm2, xmm2, xmm_reg, Assembler::AVX_512bit);
   __ vaesdeclast(xmm3, xmm3, xmm_reg, Assembler::AVX_512bit);
@@ -4788,7 +4758,7 @@ void roundDeclast(XMMRegister xmm_reg) {
   __ vaesdeclast(xmm8, xmm8, xmm_reg, Assembler::AVX_512bit);
 }
 
-  void ev_load_key(XMMRegister xmmdst, Register key, int offset, XMMRegister xmm_shuf_mask = NULL) {
+  void StubGenerator::ev_load_key(XMMRegister xmmdst, Register key, int offset, XMMRegister xmm_shuf_mask) {
     __ movdqu(xmmdst, Address(key, offset));
     if (xmm_shuf_mask != NULL) {
       __ pshufb(xmmdst, xmm_shuf_mask);
@@ -4799,7 +4769,7 @@ void roundDeclast(XMMRegister xmm_reg) {
 
   }
 
-address generate_cipherBlockChaining_decryptVectorAESCrypt() {
+address StubGenerator::generate_cipherBlockChaining_decryptVectorAESCrypt() {
     assert(VM_Version::supports_avx512_vaes(), "need AES instructions and misaligned SSE support");
     __ align(CodeEntryAlignment);
     StubCodeMark mark(this, "StubRoutines", "cipherBlockChaining_decryptAESCrypt");
@@ -5073,7 +5043,7 @@ address generate_cipherBlockChaining_decryptVectorAESCrypt() {
 }
 
 // Polynomial x^128+x^127+x^126+x^121+1
-address ghash_polynomial_addr() {
+address StubGenerator::ghash_polynomial_addr() {
     __ align(CodeEntryAlignment);
     StubCodeMark mark(this, "StubRoutines", "_ghash_poly_addr");
     address start = __ pc();
@@ -5082,7 +5052,7 @@ address ghash_polynomial_addr() {
     return start;
 }
 
-address ghash_shufflemask_addr() {
+address StubGenerator::ghash_shufflemask_addr() {
     __ align(CodeEntryAlignment);
     StubCodeMark mark(this, "StubRoutines", "_ghash_shuffmask_addr");
     address start = __ pc();
@@ -5092,7 +5062,7 @@ address ghash_shufflemask_addr() {
 }
 
 // Ghash single and multi block operations using AVX instructions
-address generate_avx_ghash_processBlocks() {
+address StubGenerator::generate_avx_ghash_processBlocks() {
     __ align(CodeEntryAlignment);
 
     StubCodeMark mark(this, "StubRoutines", "ghash_processBlocks");
@@ -5112,7 +5082,7 @@ address generate_avx_ghash_processBlocks() {
 }
 
   // byte swap x86 long
-  address generate_ghash_long_swap_mask() {
+  address StubGenerator::generate_ghash_long_swap_mask() {
     __ align(CodeEntryAlignment);
     StubCodeMark mark(this, "StubRoutines", "ghash_long_swap_mask");
     address start = __ pc();
@@ -5122,7 +5092,7 @@ address generate_avx_ghash_processBlocks() {
   }
 
   // byte swap x86 byte array
-  address generate_ghash_byte_swap_mask() {
+  address StubGenerator::generate_ghash_byte_swap_mask() {
     __ align(CodeEntryAlignment);
     StubCodeMark mark(this, "StubRoutines", "ghash_byte_swap_mask");
     address start = __ pc();
@@ -5132,7 +5102,7 @@ address generate_avx_ghash_processBlocks() {
   }
 
   /* Single and multi-block ghash operations */
-  address generate_ghash_processBlocks() {
+  address StubGenerator::generate_ghash_processBlocks() {
     __ align(CodeEntryAlignment);
     Label L_ghash_loop, L_exit;
     StubCodeMark mark(this, "StubRoutines", "ghash_processBlocks");
@@ -5260,7 +5230,7 @@ address generate_avx_ghash_processBlocks() {
     return start;
   }
 
-  address base64_shuffle_addr()
+  address StubGenerator::base64_shuffle_addr()
   {
     __ align64();
     StubCodeMark mark(this, "StubRoutines", "shuffle_base64");
@@ -5278,7 +5248,7 @@ address generate_avx_ghash_processBlocks() {
     return start;
   }
 
-  address base64_avx2_shuffle_addr()
+  address StubGenerator::base64_avx2_shuffle_addr()
   {
     __ align32();
     StubCodeMark mark(this, "StubRoutines", "avx2_shuffle_base64");
@@ -5290,7 +5260,7 @@ address generate_avx_ghash_processBlocks() {
     return start;
   }
 
-  address base64_avx2_input_mask_addr()
+  address StubGenerator::base64_avx2_input_mask_addr()
   {
     __ align32();
     StubCodeMark mark(this, "StubRoutines", "avx2_input_mask_base64");
@@ -5302,7 +5272,7 @@ address generate_avx_ghash_processBlocks() {
     return start;
   }
 
-  address base64_avx2_lut_addr()
+  address StubGenerator::base64_avx2_lut_addr()
   {
     __ align32();
     StubCodeMark mark(this, "StubRoutines", "avx2_lut_base64");
@@ -5320,7 +5290,7 @@ address generate_avx_ghash_processBlocks() {
     return start;
   }
 
-  address base64_encoding_table_addr()
+  address StubGenerator::base64_encoding_table_addr()
   {
     __ align64();
     StubCodeMark mark(this, "StubRoutines", "encoding_table_base64");
@@ -5351,7 +5321,7 @@ address generate_avx_ghash_processBlocks() {
   // Intrinsic function prototype in Base64.java:
   // private void encodeBlock(byte[] src, int sp, int sl, byte[] dst, int dp,
   // boolean isURL) {
-  address generate_base64_encodeBlock()
+  address StubGenerator::generate_base64_encodeBlock()
   {
     __ align(CodeEntryAlignment);
     StubCodeMark mark(this, "StubRoutines", "implEncode");
@@ -5728,7 +5698,7 @@ address generate_avx_ghash_processBlocks() {
   }
 
   // base64 AVX512vbmi tables
-  address base64_vbmi_lookup_lo_addr() {
+  address StubGenerator::base64_vbmi_lookup_lo_addr() {
     __ align64();
     StubCodeMark mark(this, "StubRoutines", "lookup_lo_base64");
     address start = __ pc();
@@ -5745,7 +5715,7 @@ address generate_avx_ghash_processBlocks() {
     return start;
   }
 
-  address base64_vbmi_lookup_hi_addr() {
+  address StubGenerator::base64_vbmi_lookup_hi_addr() {
     __ align64();
     StubCodeMark mark(this, "StubRoutines", "lookup_hi_base64");
     address start = __ pc();
@@ -5761,7 +5731,7 @@ address generate_avx_ghash_processBlocks() {
     __ emit_data64(0x8080808080333231, relocInfo::none);
     return start;
   }
-  address base64_vbmi_lookup_lo_url_addr() {
+  address StubGenerator::base64_vbmi_lookup_lo_url_addr() {
     __ align64();
     StubCodeMark mark(this, "StubRoutines", "lookup_lo_base64url");
     address start = __ pc();
@@ -5778,7 +5748,7 @@ address generate_avx_ghash_processBlocks() {
     return start;
   }
 
-  address base64_vbmi_lookup_hi_url_addr() {
+  address StubGenerator::base64_vbmi_lookup_hi_url_addr() {
     __ align64();
     StubCodeMark mark(this, "StubRoutines", "lookup_hi_base64url");
     address start = __ pc();
@@ -5795,7 +5765,7 @@ address generate_avx_ghash_processBlocks() {
     return start;
   }
 
-  address base64_vbmi_pack_vec_addr() {
+  address StubGenerator::base64_vbmi_pack_vec_addr() {
     __ align64();
     StubCodeMark mark(this, "StubRoutines", "pack_vec_base64");
     address start = __ pc();
@@ -5812,7 +5782,7 @@ address generate_avx_ghash_processBlocks() {
     return start;
   }
 
-  address base64_vbmi_join_0_1_addr() {
+  address StubGenerator::base64_vbmi_join_0_1_addr() {
     __ align64();
     StubCodeMark mark(this, "StubRoutines", "join_0_1_base64");
     address start = __ pc();
@@ -5829,7 +5799,7 @@ address generate_avx_ghash_processBlocks() {
     return start;
   }
 
-  address base64_vbmi_join_1_2_addr() {
+  address StubGenerator::base64_vbmi_join_1_2_addr() {
     __ align64();
     StubCodeMark mark(this, "StubRoutines", "join_1_2_base64");
     address start = __ pc();
@@ -5846,7 +5816,7 @@ address generate_avx_ghash_processBlocks() {
     return start;
   }
 
-  address base64_vbmi_join_2_3_addr() {
+  address StubGenerator::base64_vbmi_join_2_3_addr() {
     __ align64();
     StubCodeMark mark(this, "StubRoutines", "join_2_3_base64");
     address start = __ pc();
@@ -5863,7 +5833,7 @@ address generate_avx_ghash_processBlocks() {
     return start;
   }
 
-  address base64_decoding_table_addr() {
+  address StubGenerator::base64_decoding_table_addr() {
     StubCodeMark mark(this, "StubRoutines", "decoding_table_base64");
     address start = __ pc();
     __ emit_data64(0xffffffffffffffff, relocInfo::none);
@@ -5942,7 +5912,7 @@ address generate_avx_ghash_processBlocks() {
 //
 // Intrinsic function prototype in Base64.java:
 // private void decodeBlock(byte[] src, int sp, int sl, byte[] dst, int dp, boolean isURL, isMIME) {
-  address generate_base64_decodeBlock() {
+  address StubGenerator::generate_base64_decodeBlock() {
     __ align(CodeEntryAlignment);
     StubCodeMark mark(this, "StubRoutines", "implDecode");
     address start = __ pc();
@@ -6314,8 +6284,8 @@ address generate_avx_ghash_processBlocks() {
     const Register out_byte_count = rbx;
     const Register byte1 = r13;
     const Register byte2 = r15;
-    const Register byte3 = WINDOWS_ONLY(r8) NOT_WINDOWS(rdx);
-    const Register byte4 = WINDOWS_ONLY(r10) NOT_WINDOWS(r9);
+    const Register byte3 = WIN64_ONLY(r8) NOT_WIN64(rdx);
+    const Register byte4 = WIN64_ONLY(r10) NOT_WIN64(r9);
 
     __ shrl(length, 2);    // Multiple of 4 bytes only - length is # 4-byte chunks
     __ cmpl(length, 0);
@@ -6391,7 +6361,7 @@ address generate_avx_ghash_processBlocks() {
    * Ouput:
    *       rax   - int crc result
    */
-  address generate_updateBytesCRC32() {
+  address StubGenerator::generate_updateBytesCRC32() {
     assert(UseCRC32Intrinsics, "need AVX and CLMUL instructions");
 
     __ align(CodeEntryAlignment);
@@ -6447,7 +6417,7 @@ address generate_avx_ghash_processBlocks() {
   * Ouput:
   *       rax   - int crc result
   */
-  address generate_updateBytesCRC32C(bool is_pclmulqdq_supported) {
+  address StubGenerator::generate_updateBytesCRC32C(bool is_pclmulqdq_supported) {
       assert(UseCRC32CIntrinsics, "need SSE4_2");
       __ align(CodeEntryAlignment);
       StubCodeMark mark(this, "StubRoutines", "updateBytesCRC32C");
@@ -6526,7 +6496,7 @@ address generate_avx_ghash_processBlocks() {
    *   rax   - int adler result
    */
 
-  address generate_updateBytesAdler32() {
+  address StubGenerator::generate_updateBytesAdler32() {
       assert(UseAdler32Intrinsics, "need AVX2");
 
       __ align(CodeEntryAlignment);
@@ -6569,7 +6539,7 @@ address generate_avx_ghash_processBlocks() {
    *    rsp+40    - z address
    *    rsp+48    - z length
    */
-  address generate_multiplyToLen() {
+  address StubGenerator::generate_multiplyToLen() {
     __ align(CodeEntryAlignment);
     StubCodeMark mark(this, "StubRoutines", "multiplyToLen");
 
@@ -6629,7 +6599,7 @@ address generate_avx_ghash_processBlocks() {
   *  Output:
   *        rax   - int >= mismatched index, < 0 bitwise complement of tail
   */
-  address generate_vectorizedMismatch() {
+  address StubGenerator::generate_vectorizedMismatch() {
     __ align(CodeEntryAlignment);
     StubCodeMark mark(this, "StubRoutines", "vectorizedMismatch");
     address start = __ pc();
@@ -6679,7 +6649,7 @@ address generate_avx_ghash_processBlocks() {
   //    c_rarg3   - z lenth
    *
    */
-  address generate_squareToLen() {
+  address StubGenerator::generate_squareToLen() {
 
     __ align(CodeEntryAlignment);
     StubCodeMark mark(this, "StubRoutines", "squareToLen");
@@ -6715,7 +6685,7 @@ address generate_avx_ghash_processBlocks() {
     return start;
   }
 
-  address generate_method_entry_barrier() {
+  address StubGenerator::generate_method_entry_barrier() {
     __ align(CodeEntryAlignment);
     StubCodeMark mark(this, "StubRoutines", "nmethod_entry_barrier");
 
@@ -6805,7 +6775,7 @@ address generate_avx_ghash_processBlocks() {
    * Win64
    *    rsp+40    - k
    */
-  address generate_mulAdd() {
+  address StubGenerator::generate_mulAdd() {
     __ align(CodeEntryAlignment);
     StubCodeMark mark(this, "StubRoutines", "mulAdd");
 
@@ -6846,7 +6816,7 @@ address generate_avx_ghash_processBlocks() {
     return start;
   }
 
-  address generate_bigIntegerRightShift() {
+  address StubGenerator::generate_bigIntegerRightShift() {
     __ align(CodeEntryAlignment);
     StubCodeMark mark(this, "StubRoutines", "bigIntegerRightShiftWorker");
 
@@ -6863,8 +6833,8 @@ address generate_avx_ghash_processBlocks() {
     // For everything else, we prefer using r9 and r10 since we do not have to save them before use.
     const Register tmp1 = r11;                    // Caller save.
     const Register tmp2 = rax;                    // Caller save.
-    const Register tmp3 = WINDOWS_ONLY(r12) NOT_WINDOWS(r9);   // Windows: Callee save. Linux: Caller save.
-    const Register tmp4 = WINDOWS_ONLY(r13) NOT_WINDOWS(r10);  // Windows: Callee save. Linux: Caller save.
+    const Register tmp3 = WIN64_ONLY(r12) NOT_WIN64(r9);   // Windows: Callee save. Linux: Caller save.
+    const Register tmp4 = WIN64_ONLY(r13) NOT_WIN64(r10);  // Windows: Callee save. Linux: Caller save.
     const Register tmp5 = r14;                    // Callee save.
     const Register tmp6 = r15;
 
@@ -6875,7 +6845,7 @@ address generate_avx_ghash_processBlocks() {
     BLOCK_COMMENT("Entry:");
     __ enter(); // required for proper stackwalking of RuntimeStub frame
 
-#ifdef _WINDOWS
+#ifdef _WIN64
     setup_arg_regs(4);
     // For windows, since last argument is on stack, we need to move it to the appropriate register.
     __ movl(totalNumIter, Address(rsp, 6 * wordSize));
@@ -6956,7 +6926,7 @@ address generate_avx_ghash_processBlocks() {
     __ BIND(Exit);
     // Restore callee save registers.
     __ pop(tmp5);
-#ifdef _WINDOWS
+#ifdef _WIN64
     __ pop(tmp4);
     __ pop(tmp3);
     restore_arg_regs();
@@ -6979,7 +6949,7 @@ address generate_avx_ghash_processBlocks() {
    * Win64
    *    rsp40    - numIter
    */
-  address generate_bigIntegerLeftShift() {
+  address StubGenerator::generate_bigIntegerLeftShift() {
     __ align(CodeEntryAlignment);
     StubCodeMark mark(this,  "StubRoutines", "bigIntegerLeftShiftWorker");
     address start = __ pc();
@@ -6994,8 +6964,8 @@ address generate_avx_ghash_processBlocks() {
     // For everything else, we prefer using r9 and r10 since we do not have to save them before use.
     const Register tmp1 = r11;                    // Caller save.
     const Register tmp2 = rax;                    // Caller save.
-    const Register tmp3 = WINDOWS_ONLY(r12) NOT_WINDOWS(r9);   // Windows: Callee save. Linux: Caller save.
-    const Register tmp4 = WINDOWS_ONLY(r13) NOT_WINDOWS(r10);  // Windows: Callee save. Linux: Caller save.
+    const Register tmp3 = WIN64_ONLY(r12) NOT_WIN64(r9);   // Windows: Callee save. Linux: Caller save.
+    const Register tmp4 = WIN64_ONLY(r13) NOT_WIN64(r10);  // Windows: Callee save. Linux: Caller save.
     const Register tmp5 = r14;                    // Callee save.
 
     const XMMRegister x0 = xmm0;
@@ -7004,7 +6974,7 @@ address generate_avx_ghash_processBlocks() {
     BLOCK_COMMENT("Entry:");
     __ enter(); // required for proper stackwalking of RuntimeStub frame
 
-#ifdef _WINDOWS
+#ifdef _WIN64
     setup_arg_regs(4);
     // For windows, since last argument is on stack, we need to move it to the appropriate register.
     __ movl(totalNumIter, Address(rsp, 6 * wordSize));
@@ -7077,7 +7047,7 @@ address generate_avx_ghash_processBlocks() {
     __ BIND(Exit);
     // Restore callee save registers.
     __ pop(tmp5);
-#ifdef _WINDOWS
+#ifdef _WIN64
     __ pop(tmp4);
     __ pop(tmp3);
     restore_arg_regs();
@@ -7087,7 +7057,7 @@ address generate_avx_ghash_processBlocks() {
     return start;
   }
 
-  address generate_libmExp() {
+  address StubGenerator::generate_libmExp() {
     StubCodeMark mark(this, "StubRoutines", "libmExp");
 
     address start = __ pc();
@@ -7116,7 +7086,7 @@ address generate_avx_ghash_processBlocks() {
 
   }
 
-  address generate_libmLog() {
+  address StubGenerator::generate_libmLog() {
     StubCodeMark mark(this, "StubRoutines", "libmLog");
 
     address start = __ pc();
@@ -7146,7 +7116,7 @@ address generate_avx_ghash_processBlocks() {
 
   }
 
-  address generate_libmLog10() {
+  address StubGenerator::generate_libmLog10() {
     StubCodeMark mark(this, "StubRoutines", "libmLog10");
 
     address start = __ pc();
@@ -7175,7 +7145,7 @@ address generate_avx_ghash_processBlocks() {
 
   }
 
-  address generate_libmPow() {
+  address StubGenerator::generate_libmPow() {
     StubCodeMark mark(this, "StubRoutines", "libmPow");
 
     address start = __ pc();
@@ -7207,7 +7177,7 @@ address generate_avx_ghash_processBlocks() {
 
   }
 
-  address generate_libmSin() {
+  address StubGenerator::generate_libmSin() {
     StubCodeMark mark(this, "StubRoutines", "libmSin");
 
     address start = __ pc();
@@ -7248,7 +7218,7 @@ address generate_avx_ghash_processBlocks() {
 
   }
 
-  address generate_libmCos() {
+  address StubGenerator::generate_libmCos() {
     StubCodeMark mark(this, "StubRoutines", "libmCos");
 
     address start = __ pc();
@@ -7289,7 +7259,7 @@ address generate_avx_ghash_processBlocks() {
 
   }
 
-  address generate_libmTan() {
+  address StubGenerator::generate_libmTan() {
     StubCodeMark mark(this, "StubRoutines", "libmTan");
 
     address start = __ pc();
@@ -7330,9 +7300,6 @@ address generate_avx_ghash_processBlocks() {
 
   }
 
-#undef __
-#define __ masm->
-
   // Continuation point for throwing of implicit exceptions that are
   // not handled in the current activation. Fabricates an exception
   // oop and initiates normal exception dispatching in this
@@ -7348,10 +7315,10 @@ address generate_avx_ghash_processBlocks() {
   // AbstractMethodError on entry) are either at call sites or
   // otherwise assume that stack unwinding will be initiated, so
   // caller saved registers were assumed volatile in the compiler.
-  address generate_throw_exception(const char* name,
+  address StubGenerator::generate_throw_exception(const char* name,
                                    address runtime_entry,
-                                   Register arg1 = noreg,
-                                   Register arg2 = noreg) {
+                                   Register arg1,
+                                   Register arg2) {
     // Information about frame layout at time of blocking runtime call.
     // Note that we only have to preserve callee-saved registers since
     // the compilers are responsible for supplying a continuation point
@@ -7369,7 +7336,7 @@ address generate_avx_ghash_processBlocks() {
 
     CodeBuffer code(name, insts_size, locs_size);
     OopMapSet* oop_maps  = new OopMapSet();
-    MacroAssembler* masm = new MacroAssembler(&code);
+    MacroAssembler* _masm = new MacroAssembler(&code);
 
     address start = __ pc();
 
@@ -7435,13 +7402,13 @@ address generate_avx_ghash_processBlocks() {
     return stub->entry_point();
   }
 
-  void create_control_words() {
+  void StubGenerator::create_control_words() {
     // Round to nearest, 64-bit mode, exceptions masked
     StubRoutines::x86::_mxcsr_std = 0x1F80;
   }
 
   // Initialization
-  void generate_initial() {
+  void StubGenerator::generate_initial() {
     // Generates all stubs and initializes the entry points
 
     // This platform-specific settings are needed by generate_call_stub()
@@ -7550,7 +7517,7 @@ address generate_avx_ghash_processBlocks() {
     }
   }
 
-  void generate_all() {
+  void StubGenerator::generate_all() {
     // Generates all stubs and initializes the entry points
 
     // These entry points require SharedInfo::stack0 to be set up in
@@ -7798,20 +7765,9 @@ address generate_avx_ghash_processBlocks() {
     }
   }
 
- public:
-  StubGenerator(CodeBuffer* code, bool all) : StubCodeGenerator(code) {
-    if (all) {
-      generate_all();
-    } else {
-      generate_initial();
-    }
-  }
-}; // end class declaration
-
-#define UCM_TABLE_MAX_ENTRIES 16
 void StubGenerator_generate(CodeBuffer* code, bool all) {
   if (UnsafeCopyMemory::_table == NULL) {
-    UnsafeCopyMemory::create_table(UCM_TABLE_MAX_ENTRIES);
+    UnsafeCopyMemory::create_table(16);
   }
   StubGenerator g(code, all);
 }
