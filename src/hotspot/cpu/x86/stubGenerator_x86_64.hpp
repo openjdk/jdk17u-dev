@@ -318,7 +318,7 @@ class StubGenerator: public StubCodeGenerator {
 
   void roundDeclast(XMMRegister xmm_reg);
 
-  void ev_load_key(XMMRegister xmmdst, Register key, int offset, XMMRegister xmm_shuf_mask = xnoreg);
+  void ev_load_key(XMMRegister xmmdst, Register key, int offset, XMMRegister xmm_shuf_mask = NULL);
 
   address generate_cipherBlockChaining_decryptVectorAESCrypt();
 
@@ -419,7 +419,6 @@ class StubGenerator: public StubCodeGenerator {
 
   // Initialization
   void generate_initial();
-  void generate_phase1();
   void generate_all();
 
  public:
